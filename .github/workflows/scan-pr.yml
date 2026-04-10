@@ -1,0 +1,102 @@
+name: AI Secret Shield — Scan PR
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write   # needed to post review comments
+
+jobs:
+  scan:
+    name: Scan LLM-generated code for secret access patterns
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # full history so we can diff against base
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install AI Secret Shield
+        run: pip install secret-shield
+
+      - name: Get changed Python/JS/shell files
+        id: changed
+        run: |
+          git diff --name-only origin/${{ github.base_ref }}...HEAD \
+            | grep -E '\.(py|js|ts|sh|bash)$' \
+            | tr '\n' ' ' \
+            > changed_files.txt
+          echo "files=$(cat changed_files.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Run AST scan on changed files
+        id: scan
+        if: steps.changed.outputs.files != ''
+        run: |
+          set +e
+          python - <<'EOF'
+          import sys, pathlib, json
+          from secret_shield.analyzer import Analyzer
+
+          analyzer = Analyzer()
+          findings = []
+
+          with open("changed_files.txt") as fh:
+              files = fh.read().split()
+
+          for path_str in files:
+              path = pathlib.Path(path_str)
+              if not path.exists():
+                  continue
+              source = path.read_text(errors="replace")
+              lang_map = {".py": "python", ".js": "javascript", ".ts": "javascript",
+                          ".sh": "bash", ".bash": "bash"}
+              lang = lang_map.get(path.suffix, "bash")
+              result = analyzer.analyze_code(source, lang=lang)
+              for f in result.findings:
+                  findings.append({
+                      "file": path_str,
+                      "line": f.line_number,
+                      "severity": f.severity,
+                      "rule": f.rule,
+                      "description": f.description,
+                  })
+
+          if findings:
+              print(json.dumps(findings, indent=2))
+              # Exit non-zero only on BLOCK-level findings
+              if any(f["severity"] == "BLOCK" for f in findings):
+                  sys.exit(1)
+          EOF
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Post PR comment with findings
+        if: failure() && steps.scan.outputs.exit_code == '1'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: [
+                '## 🛡️ AI Secret Shield — Security Scan Failed',
+                '',
+                'This PR contains code patterns that would access sensitive local files or',
+                'environment secrets. The scan blocked the following:',
+                '',
+                '```',
+                'Run `secret-shield run <script>` locally to see full details.',
+                '```',
+                '',
+                'Review the scan output in the **Actions** tab for per-file findings.',
+              ].join('\n')
+            });
